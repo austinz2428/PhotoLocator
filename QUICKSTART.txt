@@ -1,0 +1,139 @@
+=====================================================================
+  PHOTO LOCATOR — COMPLETE QUICK START & TESTING GUIDE
+  Start here to set up, test, and run Photo Locator from scratch.
+=====================================================================
+
+BEFORE YOU START — install these two prerequisites:
+
+  1. Python 3.9 or higher
+     https://www.python.org/downloads/
+     Windows: check "Add Python to PATH" during install
+
+  2. Git
+     https://git-scm.com/downloads
+     (needed to install LightGlue from GitHub)
+
+---------------------------------------------------------------------
+SETUP (Do this once per machine)
+---------------------------------------------------------------------
+
+STEP 0 — Open a terminal in this folder:
+  Windows:
+    Right-click inside the PhotoLocator folder -> "Open in Terminal"
+    OR open PowerShell and type: cd "C:\path\to\PhotoLocator"
+  Mac / Linux:
+    Open Terminal and type: cd /path/to/PhotoLocator
+
+STEP 1 — Create and activate virtual environment:
+  Windows:
+    python -m venv venv
+    venv\Scripts\activate
+  Mac / Linux:
+    python3 -m venv venv
+    source venv/bin/activate
+
+  (You should see '(venv)' at the start of your terminal line.)
+
+STEP 2 — Install dependencies:
+  pip install -r requirements.txt
+
+---------------------------------------------------------------------
+HOW TO TEST THIS OUT (3-STEP TESTING CHECKLIST)
+---------------------------------------------------------------------
+The repository comes pre-loaded with reference photos from Troy, MI
+(in data/mapillary/) and a pre-indexed database.json, so you can test
+it immediately!
+
+>>> TEST 1: INSTANT SANITY TEST (CLI)
+Run the AI geolocation pipeline directly from your terminal:
+
+  Windows:
+    python locate_photo.py --query data\mapillary\Crooks_Road_12147434.jpg --database database.json
+
+  Mac / Linux:
+    python locate_photo.py --query data/mapillary/Crooks_Road_12147434.jpg --database database.json
+
+Expected Result:
+  - Stage 1 retrieves candidate matches by visual embedding similarity.
+  - Stage 2 verifies keypoint matches using SuperPoint + LightGlue.
+  - Terminal prints:
+      Best match:        Crooks_Road_12147434.jpg
+      Coordinates:       (42.557689, -83.167070)
+      Visual similarity: 1.000
+      Keypoint matches:  ~2048
+      Map:               https://www.google.com/maps?q=...
+  If you see this, the core AI pipeline is working 100%!
+
+>>> TEST 2: TEST THE DESKTOP GUI
+Launch the visual app:
+
+  Windows:
+    Double-click run_gui.bat
+    (OR open terminal and run: python gui.py)
+
+  Mac / Linux:
+    Double-click run_gui.command in Finder
+    (OR open terminal and run: python gui.py)
+
+How to verify the GUI:
+  1. Window Resizing: Grab any edge or corner of the window and resize it.
+     Notice the cards adapt and expand smoothly.
+  2. Scrolling: Scroll up and down with your mouse wheel or trackpad.
+     A scrollbar is available on the right side.
+  3. Status Banner: Look at the top banner. It should say:
+     "✓ Reference photos available: 5 picture(s) in 'data/mapillary'"
+  4. Select Image: Click "Choose Photo..." and select any photo in data/mapillary/, e.g.:
+     data/mapillary/Crooks_Road_12147434.jpg
+  5. Click "Locate This Photo".
+  6. Verify the green "MATCH FOUND" badge appears with coordinates,
+     and click "⟶ Open on Google Maps" to confirm it opens your browser.
+
+>>> TEST 3: TEST DOWNLOADING NEW PHOTOS & REBUILDING DATABASE
+Whenever you add or download new photos, you must rebuild the database
+so the AI indexes them:
+
+1. Download new street photos:
+     python main.py
+   (Select option 7 for Troy, MI or option 2 for Detroit).
+   Images are saved to data/mapillary/ (pictures only).
+   Metadata is saved to data/metadata/ and coords.json.
+
+2. Rebuild the database:
+     python build_database.py --images data/mapillary --output database.json
+     (OR simply: python build_database.py)
+   All reference photos will be processed and indexed into database.json.
+
+3. Locate any newly downloaded photo:
+     python locate_photo.py --query data/mapillary/<new_image_name>.jpg --database database.json
+
+---------------------------------------------------------------------
+IMPORTANT RULES & FOLDER STRUCTURE
+---------------------------------------------------------------------
+- data/mapillary/   Contains ONLY picture files (.jpg, .jpeg, .png).
+                    NO JSON files are stored here!
+- data/metadata/    Contains the GPS metadata JSON files for each photo.
+- database.json     The searchable vector database generated from reference photos.
+- coords.json       Consolidated mapping of image filenames to GPS coordinates.
+
+MINIMUM 1 PHOTO REQUIREMENT:
+The system requires at least one reference photo in data/mapillary/ to run.
+If data/mapillary/ is empty, the GUI, locate_photo.py, and build_database.py
+will refuse to run and will display an explicit warning/error.
+
+---------------------------------------------------------------------
+COMMON ERRORS & FIXES
+---------------------------------------------------------------------
+- "ModuleNotFoundError: No module named 'PIL'"
+  -> You forgot to activate your venv. Run:
+     source venv/bin/activate (Mac/Linux) or venv\Scripts\activate (Windows)
+
+- "No Reference Pictures" / "No pictures found in 'data/mapillary'"
+  -> The mapillary folder has 0 photos. Run python main.py (option 2)
+     to download reference photos first.
+
+- "git is not recognized"
+  -> Install Git from https://git-scm.com/downloads (needed for LightGlue).
+
+=====================================================================
+FULL DOCUMENTATION -> See README.md
+=====================================================================

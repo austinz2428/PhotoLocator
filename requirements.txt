@@ -1,0 +1,8 @@
+numpy
+pillow
+torch
+torchvision
+requests
+pandas
+git+https://github.com/cvg/LightGlue.git
+
