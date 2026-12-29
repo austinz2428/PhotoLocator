@@ -60,13 +60,11 @@ Expected Result:
       Best match:        Crooks_Road_12147434.jpg
       Coordinates:       (42.557689, -83.167070)
       Visual similarity: 1.000
-      Keypoint matches:  ~2048
+      Keypoint matches:  about 1700
       Map:               https://www.google.com/maps?q=...
   If you see this, the core AI pipeline is working 100%!
 
->>> TEST 2: TEST THE DESKTOP GUI
-Launch the visual app:
-
+>>> TEST 2: TEST THE APP
   Windows:
     Double-click run_gui.bat
     (OR open terminal and run: python gui.py)
@@ -75,18 +73,14 @@ Launch the visual app:
     Double-click run_gui.command in Finder
     (OR open terminal and run: python gui.py)
 
-How to verify the GUI:
-  1. Window Resizing: Grab any edge or corner of the window and resize it.
-     Notice the cards adapt and expand smoothly.
-  2. Scrolling: Scroll up and down with your mouse wheel or trackpad.
-     A scrollbar is available on the right side.
-  3. Status Banner: Look at the top banner. It should say:
-     "✓ Reference photos available: 5 picture(s) in 'data/mapillary'"
-  4. Select Image: Click "Choose Photo..." and select any photo in data/mapillary/, e.g.:
+  1. A window opens with a map showing 5 green dots, the reference photos.
+  2. Drop in any photo from data/mapillary/, or click "Choose photo", e.g.:
      data/mapillary/Crooks_Road_12147434.jpg
-  5. Click "Locate This Photo".
-  6. Verify the green "MATCH FOUND" badge appears with coordinates,
-     and click "⟶ Open on Google Maps" to confirm it opens your browser.
+  3. The comparisons run by themselves. A green "Crooks Road" sign appears
+     and the map moves there.
+  4. Click "Open in Google Maps" to confirm it opens your browser.
+  5. Click "Reference photos" to collect more photos or add your own.
+     The database updates itself.
 
 >>> TEST 3: TEST DOWNLOADING NEW PHOTOS & REBUILDING DATABASE
 Whenever you add or download new photos, you must rebuild the database

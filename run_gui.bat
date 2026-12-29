@@ -2,7 +2,7 @@
 rem Move to the folder containing this batch script
 cd /d "%~dp0"
 
-echo Launching Photo Locator GUI...
+title Photo Locator
 echo.
 
 if exist "venv\Scripts\python.exe" (

@@ -2,6 +2,7 @@ numpy
 pillow
 torch
 torchvision
+opencv-python
 requests
 pandas
 git+https://github.com/cvg/LightGlue.git

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img">
+  <title>Photo Locator</title>
+  <g stroke-linejoin="round">
+    <path d="M9 7h46v28L32 57 9 35z" fill="#006b4a" stroke="#006b4a" stroke-width="12"/>
+    <path d="M10 8h44v26.5L32 55.5 10 34.5z" fill="none" stroke="#fff" stroke-width="3.5"/>
+    <path d="M20.5 19 32 39.5 43.5 19" fill="none" stroke="#f5be1c" stroke-width="4.5"/>
+  </g>
+  <g fill="#f5be1c"><circle cx="20.5" cy="19" r="5.5"/><circle cx="43.5" cy="19" r="5.5"/><circle cx="32" cy="39.5" r="5.5"/></g>
+</svg>

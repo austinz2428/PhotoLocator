@@ -8,6 +8,7 @@ every collection run, using the same {pano_id: {lat, lon}} schema as the
 main Visual Place Recognition pipeline (post.py / dataset_retrieval.py).
 """
 
+import os
 import requests
 import random
 from pathlib import Path
@@ -29,12 +30,24 @@ DETROIT_BBOX = {
 MAPILLARY_API_URL = "https://graph.mapillary.com"
 # You can use this client token for testing (public, limited rate)
 # For production, get your own free token at: https://www.mapillary.com/dashboard/developers
-CLIENT_TOKEN = "MLY|4142433049200173|72206abe5035850d6743b23a49c41333"
+# and set it in the MAPILLARY_TOKEN environment variable.
+CLIENT_TOKEN = os.environ.get("MAPILLARY_TOKEN") or "MLY|4142433049200173|72206abe5035850d6743b23a49c41333"
 
 # Where the consolidated coords.json (pipeline format) gets written by default
 DEFAULT_COORDS_JSON = "coords.json"
 DEFAULT_METADATA_DIR = "data/metadata"
 DEFAULT_MIN_DISTANCE_METERS = 350  # Minimum distance between downloaded photos
+
+_last_nominatim_call = 0.0
+
+
+def wait_for_nominatim():
+    """Nominatim asks for at most one request per second."""
+    global _last_nominatim_call
+    pause = _last_nominatim_call + 1.0 - time.monotonic()
+    if pause > 0:
+        time.sleep(pause)
+    _last_nominatim_call = time.monotonic()
 
 
 def haversine_distance_meters(lat1, lon1, lat2, lon2) -> float:
@@ -227,6 +240,7 @@ def get_location_details(lat, lon):
             'User-Agent': 'DetroitLocationML/1.0'  # Required by Nominatim
         }
 
+        wait_for_nominatim()
         response = requests.get(url, params=params, headers=headers, timeout=5)
         response.raise_for_status()
         data = response.json()
@@ -295,11 +309,14 @@ def is_location_in_city(city_field, display_name, expected_city):
     return exp in parts
 
 
-def download_images_from_place(place_query='Troy, MI', num_images=10, output_dir='data/mapillary', min_distance_meters=DEFAULT_MIN_DISTANCE_METERS):
+def download_images_from_place(place_query='Troy, MI', num_images=10, output_dir='data/mapillary', min_distance_meters=DEFAULT_MIN_DISTANCE_METERS, on_photo=None, on_error=None, should_stop=None):
     """
     Download up to `num_images` Mapillary images from distinct streets and areas in `place_query`.
     Ensures photos are not taken from the same street or within `min_distance_meters` of each other,
     and strictly validates that every photo is inside the municipal boundary of the requested city.
+
+    on_photo(metadata) is called after each download, on_error(message) when the search
+    cannot run, and should_stop() is checked between requests so a caller can cancel.
     """
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -316,12 +333,15 @@ def download_images_from_place(place_query='Troy, MI', num_images=10, output_dir
         nom_url = 'https://nominatim.openstreetmap.org/search'
         params = {'q': place_query, 'format': 'json', 'limit': 1}
         headers = {'User-Agent': 'DetroitLocationML/1.0'}
+        wait_for_nominatim()
         r = requests.get(nom_url, params=params, headers=headers, timeout=10)
         r.raise_for_status()
         results = r.json()
 
         if not results:
             print(f"No geocoding results for '{place_query}'")
+            if on_error:
+                on_error(f"No place called \u201c{place_query}\u201d was found. Try a city and state, like Troy, MI.")
             return []
 
         place = results[0]
@@ -346,6 +366,8 @@ def download_images_from_place(place_query='Troy, MI', num_images=10, output_dir
 
     except Exception as e:
         print(f"Geocoding failed: {e}")
+        if on_error:
+            on_error("The place lookup did not answer. Check your internet connection and try again.")
         return []
 
     collected = []
@@ -355,6 +377,8 @@ def download_images_from_place(place_query='Troy, MI', num_images=10, output_dir
     allow_same_street = False
 
     while len(collected) < num_images and attempts < max_attempts:
+        if should_stop and should_stop():
+            break
         attempts += 1
 
         # If many attempts passed, relax street name uniqueness while preserving minimum distance
@@ -371,6 +395,8 @@ def download_images_from_place(place_query='Troy, MI', num_images=10, output_dir
 
         downloaded_at_this_spot = False
         for img in images:
+            if should_stop and should_stop():
+                break
             img_id = img.get('id')
             if not img_id or img_id in seen_ids:
                 continue
@@ -430,6 +456,8 @@ def download_images_from_place(place_query='Troy, MI', num_images=10, output_dir
                     'landmark': landmark
                 })
                 downloaded_at_this_spot = True
+                if on_photo:
+                    on_photo(metadata)
 
             time.sleep(0.5)
 

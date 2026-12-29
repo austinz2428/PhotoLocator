@@ -1,8 +1,15 @@
-# Photo Locator
-### Visual Geolocation using SuperPoint + LightGlue
+<p align="center">
+  <img src="assets/logo.svg" width="96" alt="Photo Locator logo">
+</p>
+
+<h1 align="center">Photo Locator</h1>
 
 Given a street-level photo, this program predicts where it was taken —
 returning GPS coordinates and a clickable Google Maps link.
+
+![Photo Locator showing a match on West Wattles Road, with matching points drawn between the two photos and the place marked on a map](assets/screenshot.jpg)
+
+## Visual Geolocation using SuperPoint + LightGlue
 
 It works by comparing a query photo against a database of reference photos
 with known GPS coordinates, using a two-stage pipeline:
@@ -15,8 +22,9 @@ with known GPS coordinates, using a two-stage pipeline:
 2. **Stage 2 — Verification (precise):** SuperPoint detects distinctive
    physical keypoints (window corners, edges, textures) in both the query and
    each candidate. LightGlue matches those keypoints across the two images.
-   The candidate with the most verified matching points wins — its GPS
-   coordinates become the predicted location.
+   Matches are then checked for geometry (they must fit one camera movement)
+   and dashcam text and car hoods are ignored. The candidate with the most
+   surviving points wins — its GPS coordinates become the predicted location.
 
 <p align="center">
   <img src="assets/lightglue_matching.jpg" alt="LightGlue Keypoint Matching Demo" width="750"/>
@@ -33,10 +41,12 @@ with known GPS coordinates, using a two-stage pipeline:
 | `main.py` | Collects street photos + GPS coordinates from Mapillary |
 | `build_database.py` | Builds a searchable database from your collected photos |
 | `locate_photo.py` | Predicts a photo's location using the database (command line) |
-| `gui.py` | Desktop GUI — the easiest way to use the program |
+| `gui.py` | The app — the easiest way to use the program |
+| `web/` | The app's interface (HTML, CSS, JavaScript, map, fonts) |
+| `tests/` | Quick checks: `python -m unittest discover tests` |
 | `run_gui.bat` | 1-click launcher for Windows |
 | `run_gui.command` | 1-click launcher for Mac |
-| `assets/` | Diagrams and illustrations (e.g. LightGlue keypoint matching) |
+| `assets/` | Logo, screenshot and illustrations (e.g. LightGlue keypoint matching) |
 | `data/mapillary/` | Where collected reference photos get saved (pictures only) |
 | `data/metadata/` | Where image GPS coordinates and metadata JSON files get saved |
 
@@ -129,46 +139,45 @@ This runs every photo through a pretrained image model to generate a visual
 fingerprint, and saves everything (fingerprint + coordinates) into
 `database.json`.
 
-**Re-run this command any time you collect more photos** to keep the database
-up to date. It overwrites the old database with the full updated version.
+The app does this for you whenever the photos change. On the command line,
+re-run it after collecting. Photos already indexed are reused, so it is quick.
 
 Options:
 ```
 --images   Folder of reference photos  (default: data/mapillary)
 --output   Where to save the database  (default: database.json)
 --coords   Optional coords.json path   (default: coords.json)
+--rebuild  Recompute every fingerprint from scratch
 ```
 
 ---
 
 ## Step 3 — Predict a photo's location
 
-### Option A — Desktop GUI (recommended)
+### Option A — The app (recommended)
 
-**Windows:**
-Double-click `run_gui.bat` (or run `python gui.py` in your terminal)
+**Windows:** double-click `run_gui.bat` (or run `python gui.py`)
 
-**Mac / Linux:**
-Double-click `run_gui.command` in Finder (or run `python gui.py` in your terminal)
+**Mac / Linux:** double-click `run_gui.command` (or run `python gui.py`)
 
-A window will open. To use it:
+The app opens in its own window (or a browser tab if Chrome or Edge isn't
+installed). It runs only on your computer, and the photos you search with are
+not uploaded or kept. The map background is loaded from OpenFreeMap.
 
-1. **Database** — auto-fills with `database.json`. You can also click "Browse…" to select any custom database.
-2. **Photo to locate** — click "Choose Photo…" and pick any `.jpg` or
-   `.png` file. A thumbnail preview appears.
-3. **Candidates to verify** — how many top candidates from Stage 1 get
-   passed to LightGlue for precise verification. 5 is a good default.
-4. Click **"Locate This Photo"** — a progress bar spins while it works.
-   The first run after a fresh install will be slower (downloading model
-   weights — only happens once).
-5. Results appear in the bottom panel:
-   - **MATCH FOUND** (green) or **LOW CONFIDENCE** (orange) badge
-   - Best matching filename
-   - GPS coordinates
-   - Visual similarity score (1.000 = identical photo, lower = less similar)
-   - Keypoint match count (higher = more confident match)
-6. Click **"Open on Google Maps"** to open the predicted location in your
-   browser.
+1. **Drop, paste or choose a street photo.** The search starts right away and
+   shows each comparison as it happens.
+2. **Read the sign.**
+   - **Green**: 90 or more points line up. This is the street.
+   - **Yellow, "Maybe"**: 45 to 89 points. Compare the two photos yourself.
+   - **White, "No match"**: the place isn't in your reference photos yet.
+3. **Check the evidence.** Lines join the matching points. Point at one to
+   single it out, or pick another photo below to compare it.
+4. **Open in Google Maps**, or click the coordinates to copy them.
+
+**Reference photos** (top of the window) is where you collect photos from any
+city, add your own (their GPS is used if they have it, otherwise you place them
+on the map), move a pin, or remove a photo. Removed photos go to
+`data/removed/`, so nothing is lost.
 
 ### Option B — Command line
 
@@ -232,6 +241,20 @@ If that works, the full pipeline is wired correctly.
 
 ## How accurate is it?
 
+Tested with 21 Mapillary photos taken within 50 m of the five included
+reference photos, which were not in the database themselves:
+
+| Result | Photos | Correct street |
+|---|---|---|
+| Green | 13 | 13 |
+| Yellow, "Maybe" | 3 | 3 |
+| No match | 5 | — |
+
+Most of the misses were facing the other way, so they share nothing with the
+reference photo. This is a small test in one city: treat it as a guide. The
+location given is where the reference photo was taken, not the exact spot of
+yours.
+
 Accuracy depends almost entirely on the size and coverage of your database:
 
 | Database size | Expected accuracy |
@@ -241,8 +264,8 @@ Accuracy depends almost entirely on the size and coverage of your database:
 | 100+ photos | Starting to generalize to new angles/times of the same spots |
 | 1000+ photos | Genuinely useful for identifying unknown street photos |
 
-A **high keypoint match count (200+)** generally means a reliable prediction.
-A **low count (under 20)** means the location probably isn't well-represented
+A **high keypoint match count (90+)** generally means a reliable prediction.
+A **low count (under 45)** means the location probably isn't well-represented
 in your database yet — collect more reference photos of that area.
 
 ---
@@ -258,10 +281,11 @@ in your database yet — collect more reference photos of that area.
    computer. Use the full path if the file isn't in the PhotoLocator folder,
    e.g. `--query "C:\Users\you\Pictures\photo.jpg"`
 
-**GUI preview not showing**
-→ Make sure `pillow` is installed (`pip install pillow`). If it's installed
-   and still blank, try running from inside the PhotoLocator folder rather
-   than from another directory.
+**The map has no streets**
+→ The map background needs internet. Matching works without it.
+
+**"None of the photos in the database could be found"**
+→ Run `python build_database.py` to index the photos on this computer.
 
 **First run is very slow**
 → Normal — PyTorch and LightGlue download pretrained model weights on first
@@ -270,7 +294,7 @@ in your database yet — collect more reference photos of that area.
 **500 errors from Mapillary in `main.py`**
 → The default API token is a shared public token that can get rate-limited.
    Get your own free token at https://www.mapillary.com/dashboard/developers
-   and replace the `CLIENT_TOKEN` value near the top of `main.py`.
+   and set it as the `MAPILLARY_TOKEN` environment variable.
 
 **`pip install` fails on `git+https://github.com/cvg/LightGlue.git`**
 → `git` is not installed. Download and install it from https://git-scm.com
@@ -289,7 +313,9 @@ in your database yet — collect more reference photos of that area.
 | **PyTorch** | Deep learning framework — runs all the models |
 | **Pillow** | Image loading and processing |
 | **NumPy** | Math operations for similarity scoring |
-| **Tkinter** | Python's built-in GUI toolkit — the desktop window |
+| **OpenCV** | Geometry check on the matched points |
+| **MapLibre GL + OpenFreeMap** | The map |
+| **Overpass** | Typeface based on US highway signs |
 | **Nominatim / OpenStreetMap** | Free reverse geocoding for landmark names |
 
 ---
@@ -316,9 +342,11 @@ PhotoLocator/
 ├── main.py               ← Step 1: collect photos from Mapillary
 ├── build_database.py     ← Step 2: build the searchable database
 ├── locate_photo.py       ← Step 3: predict a location (command line)
-├── gui.py                ← Step 3: predict a location (desktop GUI)
+├── gui.py                ← Step 3: predict a location (the app)
 ├── run_gui.bat           ← 1-click Windows launcher
 ├── run_gui.command       ← 1-click Mac launcher
+├── web/                  ← the app's interface
+├── tests/                ← quick checks
 ├── requirements.txt      ← pip install -r requirements.txt
 ├── README.md             ← this file
 ├── QUICKSTART.txt        ← quick start & testing checklist

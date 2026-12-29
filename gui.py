@@ -1,471 +1,460 @@
 """
 gui.py
 
-Lightweight desktop GUI for the Photo Locator pipeline.
-Requires: build_database.py and locate_photo.py in the same folder.
+The Photo Locator app. Runs a small server on this computer only and opens
+the interface (the web/ folder) in its own window. Photos you search with are
+never uploaded anywhere: they go to this process, are matched, and deleted.
 
 Usage:
-    python gui.py
+    python gui.py                 open the app
+    python gui.py --no-window     only start the server, and print its address
 """
 
-import platform
+import argparse
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from PIL import Image, UnidentifiedImageError
 
-from PIL import Image, ImageTk
-from locate_photo import locate_photo, check_mapillary_has_pictures
+import build_database as db
+import locate_photo as locator
 
-# ── Palette ────────────────────────────────────────────────────────────────
-BG          = "#f4f5f7"
-CARD        = "#ffffff"
-BORDER      = "#e0e2e7"
-TXT         = "#1a1d21"
-MUTED       = "#6b7280"
-ACCENT      = "#2563eb"
-ACCENT_DIM  = "#93b4f0"
-SUCCESS     = "#16a34a"
-WARN        = "#d97706"
-ERROR_RED   = "#dc2626"
-PREVIEW_W   = 480
-PREVIEW_H   = 240
-SCRIPT_DIR = Path(__file__).resolve().parent
-MAPILLARY_DIR = SCRIPT_DIR / "data" / "mapillary"
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
+PHOTOS = ROOT / "data" / "mapillary"
+METADATA = ROOT / "data" / "metadata"
+REMOVED = ROOT / "data" / "removed"
+DATABASE = ROOT / "database.json"
+COORDS = ROOT / "coords.json"
 
+MAX_UPLOAD = 60 * 1024 * 1024
+UNREADABLE = "That file isn't a picture this app can read. Use a JPG, PNG, WebP or BMP."
 
-def get_mapillary_image_count(folder=MAPILLARY_DIR) -> int:
-    """Return the number of valid image files in the mapillary folder."""
-    p = Path(folder)
-    if not p.exists() or not p.is_dir():
-        return 0
-    valid_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
-    return sum(1 for f in p.iterdir() if f.is_file() and f.suffix.lower() in valid_exts)
+library_lock = threading.RLock()
+collect_lock = threading.Lock()
+thumbnails = {}
+
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("font/woff2", ".woff2")
 
 
-class LocatorGUI:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title("Photo Locator")
-        self.root.geometry("620x840")
-        self.root.minsize(500, 560)
-        self.root.resizable(True, True)
-        self.root.configure(bg=BG)
+class UserError(Exception):
+    """A problem worth showing to the person using the app, in plain words."""
 
-        self.query_path      = ""
-        self.database_path   = ""
-        self.last_result_url = None
-        self._photo_ref      = None   # ImageTk reference — must stay alive
-        self._raw_preview_img = None  # Original PIL Image for responsive preview
 
-        self._styles()
-        self._build_scrollable_container()
-        self._build()
+# ── Reference photos ─────────────────────────────────────────────────────────
 
-        # Auto-fill database if one sits next to the script or in current directory
-        default_db = SCRIPT_DIR / "database.json"
-        if not default_db.exists():
-            default_db = Path("database.json")
-        if default_db.exists():
-            self._set_db(str(default_db))
+def read_metadata(name: str) -> dict:
+    return db.read_json(METADATA / f"{Path(name).stem}_metadata.json", {}) or {}
 
-        self.refresh_mapillary_status()
 
-    # ── ttk styles ─────────────────────────────────────────────────────────
+def street_name(filename: str, metadata: dict) -> str:
+    if metadata.get("landmark"):
+        return metadata["landmark"].replace("_", " ")
+    stem = Path(filename).stem
+    return re.sub(r"_\d+$", "", stem).replace("_", " ").strip() or stem
 
-    def _styles(self):
-        s = ttk.Style()
+
+def describe_photo(path: Path, coords: dict) -> dict:
+    metadata = read_metadata(path.name)
+    lat, lon = db.find_coords_for_image(path, coords)
+    return {
+        "filename": path.name,
+        "street": street_name(path.name, metadata),
+        "city": metadata.get("city") or "",
+        "capturedAt": metadata.get("captured_at"),
+        "lat": lat,
+        "lon": lon,
+    }
+
+
+def library() -> list:
+    coords = db.read_json(COORDS, {}) or {}
+    return [describe_photo(p, coords) for p in db.list_photos(PHOTOS)]
+
+
+def photo_path(name: str) -> Path:
+    """A reference photo by name, refusing anything outside the folder."""
+    path = PHOTOS / name
+    if path.name != name or path.suffix.lower() not in db.VALID_EXTENSIONS:
+        raise UserError("That photo is not in the reference folder.")
+    return path
+
+
+def existing_photo(name: str) -> Path:
+    path = photo_path(name)
+    if not path.is_file():
+        raise UserError("That photo is no longer in the reference folder.")
+    return path
+
+
+def ensure_index(progress=None) -> list:
+    """The database, brought up to date first if photos were added, moved or removed."""
+    with library_lock:
+        located = {
+            (p["filename"], (PHOTOS / p["filename"]).stat().st_size, p["lat"], p["lon"])
+            for p in library() if p["lat"] is not None
+        }
+        if not located:
+            return []
+        database = db.read_json(DATABASE, []) or []
+        indexed = {(e["filename"], e.get("size"), e["lat"], e["lon"]) for e in database}
+        if located != indexed:
+            database, _ = db.build_database(str(PHOTOS), str(DATABASE), str(COORDS), progress=progress)
+        return database
+
+
+def gps_from_photo(image: Image.Image):
+    """Coordinates the camera stored in the file, or None."""
+    try:
+        gps = image.getexif().get_ifd(0x8825)
+        lat, lon = (float(d) + float(m) / 60 + float(s) / 3600 for d, m, s in (gps[2], gps[4]))
+        lat, lon = (-lat if gps.get(1) == "S" else lat), (-lon if gps.get(3) == "W" else lon)
+        if (lat or lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
+            return lat, lon
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        pass
+    return None
+
+
+def open_upload(body: bytes) -> Image.Image:
+    try:
+        image = Image.open(io.BytesIO(body))
+        image.load()
+        return image
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
+        raise UserError(UNREADABLE)
+
+
+def set_location(name: str, lat: float, lon: float, landmark="", city="") -> dict:
+    path = existing_photo(name)
+    with library_lock:
+        metadata = read_metadata(name)
+        metadata.update(filename=name, latitude=lat, longitude=lon)
+        if landmark:
+            metadata["landmark"] = landmark
+        if city:
+            metadata["city"] = city
+        db.write_json(METADATA / f"{path.stem}_metadata.json", metadata, indent=2)
+        coords = db.read_json(COORDS, {}) or {}
+        coords[path.stem] = {"lat": lat, "lon": lon}
+        db.write_json(COORDS, coords, indent=2)
+        return describe_photo(path, coords)
+
+
+def name_and_set_location(name: str, lat: float, lon: float) -> dict:
+    """Save coordinates, with the street name looked up when the internet allows."""
+    from main import get_location_details
+
+    landmark, city, _, _ = get_location_details(lat, lon)
+    landmark = "" if landmark == "unknown_location" else landmark.replace("_", " ")
+    return set_location(name, lat, lon, landmark, city)
+
+
+def add_photo(name: str, body: bytes) -> dict:
+    image = open_upload(body)
+    stem = re.sub(r"[^\w\- ]+", "_", Path(name).stem).strip() or "photo"
+    suffix = {"JPEG": ".jpg", "PNG": ".png", "WEBP": ".webp", "BMP": ".bmp"}.get(image.format)
+    if not suffix:
+        raise UserError(UNREADABLE)
+    with library_lock:
+        PHOTOS.mkdir(parents=True, exist_ok=True)
+        # Names must be unused by photos and by leftover coordinates, which are found by name.
+        coords = db.read_json(COORDS, {}) or {}
+        used = {p.stem for p in db.list_photos(PHOTOS)} | set(coords)
+        used |= {p.name[: -len("_metadata.json")] for p in METADATA.glob("*_metadata.json")}
+        unique, n = stem, 2
+        while unique in used:
+            unique, n = f"{stem} {n}", n + 1
+        path = PHOTOS / (unique + suffix)
+        path.write_bytes(body)
+    gps = gps_from_photo(image)
+    return name_and_set_location(path.name, *gps) if gps else describe_photo(path, {})
+
+
+def move_photo(name: str, restore: bool):
+    """Removing only moves the picture and its metadata to data/removed, so it can be undone."""
+    photo_path(name)
+    meta = f"{Path(name).stem}_metadata.json"
+    with library_lock:
+        for home, filename in ((PHOTOS, name), (METADATA, meta)):
+            source, target = (REMOVED, home) if restore else (home, REMOVED)
+            if (source / filename).is_file():
+                target.mkdir(parents=True, exist_ok=True)
+                os.replace(source / filename, target / filename)
+
+
+def thumbnail(path: Path) -> bytes:
+    key = (path.name, path.stat().st_mtime_ns)
+    if key not in thumbnails:
+        image = db.open_photo(path)
+        image.thumbnail((480, 480))
+        out = io.BytesIO()
+        image.save(out, "JPEG", quality=82)
+        thumbnails[key] = out.getvalue()
+    return thumbnails[key]
+
+
+# ── Long jobs, sent to the page one JSON line at a time ──────────────────────
+
+def locate_job(body: bytes, candidates: int, send):
+    image = open_upload(body)
+    if not any(p["lat"] is not None for p in library()):
+        raise UserError("There are no reference photos to compare with yet. Collect some first.")
+    database = ensure_index(lambda done, total, name: send({"type": "indexing", "done": done, "total": total}))
+    names = {p["filename"]: p for p in library()}
+
+    handle, temporary = tempfile.mkstemp(suffix="." + (image.format or "jpg").lower())
+    events = None
+    try:
+        with os.fdopen(handle, "wb") as f:
+            f.write(body)
+        events = locator.search(temporary, database, DATABASE, candidates, images_dir=PHOTOS)
+        for event in events:
+            for item in event.get("candidates") or event.get("ranked") or [event]:
+                known = names.get(item["filename"], {})
+                item.update({k: known.get(k) for k in ("street", "city", "capturedAt")})
+            if event["type"] == "result":
+                event["librarySize"] = len(database)
+            send(event)
+    finally:
+        if events:
+            events.close()
+        os.unlink(temporary)
+
+
+def collect_job(place: str, count: int, send):
+    from main import build_coords_json, download_images_from_place
+
+    if not collect_lock.acquire(blocking=False):
+        raise UserError("Photos are already being collected. Wait for that to finish, or stop it.")
+    failures, disconnected = [], threading.Event()
+
+    def try_send(event):
         try:
-            s.theme_use("clam")
-        except tk.TclError:
-            pass
-        s.configure("Card.TFrame",  background=CARD)
-        s.configure("BG.TFrame",    background=BG)
-        s.configure("Thin.Horizontal.TProgressbar",
-                    troughcolor="#e5e7eb", background=ACCENT, thickness=5)
+            send(event)
+        except OSError:
+            disconnected.set()
 
-    # ── Scrollable container ───────────────────────────────────────────────
+    def still_there():
+        try_send({"type": "searching"})
+        return disconnected.is_set()
 
-    def _build_scrollable_container(self):
-        self.container = tk.Frame(self.root, bg=BG)
-        self.container.pack(fill="both", expand=True)
-
-        self.canvas = tk.Canvas(self.container, bg=BG, highlightthickness=0, borderwidth=0)
-        self.scrollbar = ttk.Scrollbar(self.container, orient="vertical", command=self.canvas.yview)
-
-        self.content_frame = tk.Frame(self.canvas, bg=BG)
-        self.canvas_window = self.canvas.create_window((0, 0), window=self.content_frame, anchor="nw")
-
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
-
-        self.scrollbar.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-
-        # Update scrollregion when content_frame size changes
-        self.content_frame.bind("<Configure>", self._on_content_configure)
-        # Stretch content_frame width to match canvas width when window is resized
-        self.canvas.bind("<Configure>", self._on_canvas_configure)
-
-        self._bind_mousewheel()
-
-    def _on_content_configure(self, event=None):
-        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
-
-    def _on_canvas_configure(self, event):
-        # Match content_frame width to canvas width so cards stretch smoothly
-        self.canvas.itemconfig(self.canvas_window, width=event.width)
-
-    def _bind_mousewheel(self):
-        def _on_mousewheel(event):
-            bbox = self.canvas.bbox("all")
-            if bbox and (bbox[3] - bbox[1]) > self.canvas.winfo_height():
-                if event.num == 4:
-                    self.canvas.yview_scroll(-2, "units")
-                elif event.num == 5:
-                    self.canvas.yview_scroll(2, "units")
-                elif hasattr(event, "delta") and event.delta:
-                    if platform.system() == "Darwin":
-                        # macOS trackpad / mouse
-                        self.canvas.yview_scroll(int(-1 * event.delta), "units")
-                    else:
-                        # Windows / Linux
-                        self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        self.canvas.bind("<MouseWheel>", _on_mousewheel)
-        self.content_frame.bind("<MouseWheel>", _on_mousewheel)
-        self.canvas.bind("<Button-4>", _on_mousewheel)
-        self.canvas.bind("<Button-5>", _on_mousewheel)
-        self.root.bind_all("<MouseWheel>", _on_mousewheel)
-        self.root.bind_all("<Button-4>", _on_mousewheel)
-        self.root.bind_all("<Button-5>", _on_mousewheel)
-
-    # ── helpers ────────────────────────────────────────────────────────────
-
-    def _card(self, parent):
-        wrap = tk.Frame(parent, bg=BG)
-        wrap.pack(fill="x", padx=20, pady=(0, 12))
-        inner = tk.Frame(wrap, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        inner.pack(fill="both", expand=True)
-        return inner
-
-    def _section_label(self, parent, text):
-        tk.Label(parent, text=text, font=("Segoe UI", 7, "bold"),
-                 bg=CARD, fg=MUTED).pack(anchor="w", padx=16, pady=(12, 0))
-
-    def _divider(self, parent):
-        tk.Frame(parent, bg=BORDER, height=1).pack(fill="x", padx=16, pady=6)
-
-    def _btn(self, parent, text, command, small=False):
-        f = ("Segoe UI", 9) if small else ("Segoe UI", 10)
-        return tk.Button(parent, text=text, command=command,
-                         font=f, bg="#eef0f3", fg=TXT,
-                         relief="flat", cursor="hand2",
-                         activebackground="#dfe2e7",
-                         padx=10, pady=4)
-
-    # ── layout ─────────────────────────────────────────────────────────────
-
-    def _build(self):
-        # Header
-        hdr = tk.Frame(self.content_frame, bg=BG)
-        hdr.pack(fill="x", padx=20, pady=(18, 12))
-        tk.Label(hdr, text="Photo Locator",
-                 font=("Segoe UI", 20, "bold"), bg=BG, fg=TXT).pack(anchor="w")
-        tk.Label(hdr, text="Visual Geolocation with SuperPoint + LightGlue",
-                 font=("Segoe UI", 10), bg=BG, fg=MUTED).pack(anchor="w", pady=(2, 0))
-
-        # ── Mapillary Status Banner ───────────────────────
-        self.status_banner = tk.Frame(self.content_frame, bg="#e0f2fe", highlightbackground="#bae6fd", highlightthickness=1)
-        self.status_banner.pack(fill="x", padx=20, pady=(0, 12))
-        self.status_banner_lbl = tk.Label(
-            self.status_banner,
-            text="",
-            font=("Segoe UI", 9),
-            bg="#e0f2fe",
-            fg="#0369a1",
-            anchor="w",
-            padx=12,
-            pady=6,
+    try:
+        found = download_images_from_place(
+            place, count, output_dir=str(PHOTOS),
+            on_photo=lambda m: try_send({"type": "photo", "street": m["landmark"]}),
+            on_error=failures.append,
+            should_stop=still_there,
         )
-        self.status_banner_lbl.pack(side="left", fill="x", expand=True)
-        self._btn(self.status_banner, "Refresh", self.refresh_mapillary_status, small=True).pack(side="right", padx=8, pady=4)
+        if failures:
+            raise UserError(failures[0])
+        if found:
+            build_coords_json(str(PHOTOS), str(METADATA), str(COORDS), verbose=False)
+            ensure_index(lambda done, total, name: try_send({"type": "indexing", "done": done, "total": total}))
+        try_send({"type": "done", "found": len(found)})
+    finally:
+        collect_lock.release()
 
-        # ── Database card ─────────────────────────────────
-        db_card = self._card(self.content_frame)
-        self._section_label(db_card, "DATABASE")
-        db_row = tk.Frame(db_card, bg=CARD)
-        db_row.pack(fill="x", padx=16, pady=(6, 12))
-        self.db_label = tk.Label(db_row, text="No database selected",
-                                 font=("Segoe UI", 10), bg=CARD, fg=MUTED, anchor="w")
-        self.db_label.pack(side="left", fill="x", expand=True)
-        self._btn(db_row, "Browse…", self.choose_database, small=True).pack(side="right")
 
-        # ── Photo card ────────────────────────────────────
-        photo_card = self._card(self.content_frame)
-        self._section_label(photo_card, "PHOTO TO LOCATE")
+# ── Server ───────────────────────────────────────────────────────────────────
 
-        pick_row = tk.Frame(photo_card, bg=CARD)
-        pick_row.pack(fill="x", padx=16, pady=(6, 8))
-        self.photo_label = tk.Label(pick_row, text="No photo selected",
-                                    font=("Segoe UI", 10), bg=CARD, fg=MUTED, anchor="w")
-        self.photo_label.pack(side="left", fill="x", expand=True)
-        self._btn(pick_row, "Choose Photo…", self.choose_photo, small=True).pack(side="right")
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PhotoLocator"
 
-        # Preview box — resizes horizontally with the card
-        self.preview_frame = tk.Frame(
-            photo_card,
-            height=PREVIEW_H,
-            bg="#e9eaec",
-            highlightbackground=BORDER, highlightthickness=1,
-        )
-        self.preview_frame.pack(fill="x", padx=16, pady=(0, 12))
-        self.preview_frame.pack_propagate(False)
-        self.preview_frame.bind("<Configure>", self._on_preview_resize)
+    def log_message(self, *args):
+        pass
 
-        # Centered image label
-        self.preview_img_label = tk.Label(
-            self.preview_frame,
-            text="Preview will appear here",
-            font=("Segoe UI", 9), bg="#e9eaec", fg=MUTED,
-        )
-        self.preview_img_label.place(relx=0.5, rely=0.5, anchor="center")
+    def reply(self, status, body, content_type="application/json", cache="no-store"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
 
-        # ── Action card ───────────────────────────────────
-        action_card = self._card(self.content_frame)
-        action_inner = tk.Frame(action_card, bg=CARD)
-        action_inner.pack(fill="x", padx=16, pady=12)
+    def body(self) -> bytes:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_UPLOAD:
+            self.close_connection = True
+            raise UserError("That file is over 60 MB. Use a smaller copy.")
+        return self.rfile.read(length)
 
-        opt_row = tk.Frame(action_inner, bg=CARD)
-        opt_row.pack(fill="x")
-        tk.Label(opt_row, text="Candidates to verify:",
-                 font=("Segoe UI", 10), bg=CARD, fg=TXT).pack(side="left")
-        self.candidates_var = tk.IntVar(value=5)
-        tk.Spinbox(opt_row, from_=1, to=20, width=4,
-                   textvariable=self.candidates_var,
-                   font=("Segoe UI", 10)).pack(side="left", padx=(8, 0))
+    def json_body(self) -> dict:
+        data = json.loads(self.body() or b"{}")
+        return data if isinstance(data, dict) else {}
 
-        self.locate_btn = tk.Button(
-            action_inner, text="Locate This Photo",
-            font=("Segoe UI", 11, "bold"),
-            bg=ACCENT, fg="white", activebackground="#1d4ed8",
-            relief="flat", cursor="hand2",
-            padx=14, pady=9,
-            command=self.run_locate,
-        )
-        self.locate_btn.pack(fill="x", pady=(12, 6))
+    def stream(self, job, *args):
+        """Run a job, sending each event as one line. A closed page stops the job."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
 
-        self.progress = ttk.Progressbar(action_inner, mode="indeterminate",
-                                        style="Thin.Horizontal.TProgressbar")
-        self.status_var = tk.StringVar(value="Ready.")
-        self.status_lbl = tk.Label(action_inner, textvariable=self.status_var,
-                                   font=("Segoe UI", 9), bg=CARD, fg=MUTED)
-        self.status_lbl.pack(anchor="w")
+        def send(event):
+            self.wfile.write(json.dumps(event).encode() + b"\n")
+            self.wfile.flush()
 
-        # ── Results card ──────────────────────────────────
-        res_card = self._card(self.content_frame)
-        self._section_label(res_card, "RESULT")
-        self.result_frame = tk.Frame(res_card, bg=CARD)
-        self.result_frame.pack(fill="x", padx=16, pady=(6, 0))
-        tk.Label(self.result_frame, text="Run a search to see results here.",
-                 font=("Segoe UI", 10), bg=CARD, fg=MUTED).pack(anchor="w", pady=12)
-
-        self.map_btn = tk.Button(
-            res_card, text="⟶  Open on Google Maps",
-            font=("Segoe UI", 10, "bold"),
-            bg="#eaf7ee", fg=SUCCESS, activebackground="#d7f0dd",
-            relief="flat", cursor="hand2", padx=12, pady=7,
-            state="disabled", command=self.open_map,
-        )
-        self.map_btn.pack(fill="x", padx=16, pady=(4, 14))
-
-        # Bottom padding inside scrollable frame
-        tk.Frame(self.content_frame, bg=BG, height=20).pack()
-
-    # ── Status & Validation ────────────────────────────────────────────────
-
-    def refresh_mapillary_status(self):
-        """Check the number of pictures in data/mapillary and update the banner."""
-        count = get_mapillary_image_count()
-        if count == 0:
-            self.status_banner.config(bg="#fef2f2", highlightbackground="#fecaca")
-            self.status_banner_lbl.config(
-                text="⚠️ Warning: No pictures in 'data/mapillary'. Add at least 1 picture to locate photos.",
-                bg="#fef2f2", fg=ERROR_RED
-            )
-        else:
-            self.status_banner.config(bg="#f0fdf4", highlightbackground="#bbf7d0")
-            self.status_banner_lbl.config(
-                text=f"✓ Reference photos available: {count} picture(s) in 'data/mapillary'",
-                bg="#f0fdf4", fg="#15803d"
-            )
-        return count
-
-    # ── Actions ────────────────────────────────────────────────────────────
-
-    def _set_db(self, path: str):
-        self.database_path = path
-        self.db_label.config(text=Path(path).name, fg=TXT)
-
-    def choose_database(self):
-        path = filedialog.askopenfilename(
-            title="Select database.json",
-            filetypes=[("JSON files", "*.json")],
-        )
-        if path:
-            self._set_db(path)
-
-    def choose_photo(self):
-        path = filedialog.askopenfilename(
-            title="Select a photo",
-            filetypes=[("Image files", "*.jpg *.jpeg *.png *.webp *.bmp")],
-        )
-        if path:
-            self.query_path = path
-            self.photo_label.config(text=Path(path).name, fg=TXT)
-            self._show_preview(path)
-
-    def _on_preview_resize(self, event=None):
-        if self._raw_preview_img:
-            self._render_scaled_preview()
-
-    def _show_preview(self, path: str):
         try:
-            self._raw_preview_img = Image.open(path).convert("RGB")
-            self._render_scaled_preview()
-        except Exception as exc:
-            self.preview_img_label.config(image="", text=f"Could not load preview:\n{exc}")
-            self._photo_ref = None
-            self._raw_preview_img = None
+            job(*args, send)
+        except OSError as error:
+            if not isinstance(error, ConnectionError):
+                self.report(send, error)
+        except Exception as error:
+            self.report(send, error)
 
-    def _render_scaled_preview(self):
-        if not self._raw_preview_img:
-            return
+    def report(self, send, error):
         try:
-            target_w = max(self.preview_frame.winfo_width() - 20, PREVIEW_W)
-            target_h = PREVIEW_H
-
-            img_w, img_h = self._raw_preview_img.size
-            scale = min(target_w / img_w, target_h / img_h)
-            new_w = max(1, int(img_w * scale))
-            new_h = max(1, int(img_h * scale))
-
-            resized = self._raw_preview_img.resize((new_w, new_h), Image.LANCZOS)
-            tk_img = ImageTk.PhotoImage(resized)
-            self._photo_ref = tk_img
-
-            self.preview_img_label.config(image=tk_img, text="", bg="#e9eaec")
-            self.preview_img_label.image = tk_img
-            self.preview_img_label.place(relx=0.5, rely=0.5, anchor="center")
-        except Exception:
+            send({"type": "error", "message": explain(error)})
+        except OSError:
             pass
 
-    def run_locate(self):
-        # 1. Verify at least one picture exists in the mapillary folder
-        pic_count = self.refresh_mapillary_status()
-        if pic_count < 1:
-            messagebox.showerror(
-                "No Reference Pictures",
-                "Cannot proceed: The 'data/mapillary' folder contains 0 pictures.\n\n"
-                "There must be at least one picture in 'data/mapillary' for Photo Locator to work.\n"
-                "Please add photos to the folder or run main.py to collect some first."
-            )
-            return
+    def allowed(self) -> bool:
+        """Only this app's own page may talk to the server, not other websites."""
+        hosts = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+        origin = self.headers.get("Origin")
+        return self.headers.get("Host") in hosts and (not origin or urlsplit(origin).netloc in hosts)
 
-        # 2. Verify query photo
-        if not self.query_path or not Path(self.query_path).exists():
-            messagebox.showerror("No photo", "Please choose a valid photo first.")
-            return
-
-        # 3. Verify database
-        if not self.database_path or not Path(self.database_path).exists():
-            messagebox.showerror("No database", "Please choose a valid database.json first.")
-            return
-
-        self.locate_btn.config(state="disabled", bg="#93b4f0")
-        self.map_btn.config(state="disabled")
-        self.last_result_url = None
-        self._clear_results()
-        self.status_var.set("Working… extracting features and verifying keypoints.")
-        self.progress.pack(fill="x", pady=(0, 5), before=self.status_lbl)
-        self.progress.start(10)
-
-        threading.Thread(
-            target=self._worker,
-            args=(self.query_path, self.database_path, self.candidates_var.get()),
-            daemon=True,
-        ).start()
-
-    def _worker(self, query, db, top_n):
+    def handle_request(self):
+        if not self.allowed():
+            return self.reply(403, {"error": "Not allowed."})
+        url = urlsplit(self.path)
+        parts = [unquote(p) for p in url.path.strip("/").split("/") if p]
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
-            best = locate_photo(query, db, top_n=top_n, mapillary_dir=MAPILLARY_DIR)
-            self.root.after(0, lambda: self._done(best, None))
-        except Exception as exc:
-            self.root.after(0, lambda: self._done(None, exc))
+            self.route(self.command, parts, query)
+        except ConnectionError:
+            pass
+        except Exception as error:
+            self.reply(400 if isinstance(error, (UserError, ValueError)) else 500, {"error": explain(error)})
 
-    def _done(self, best, error):
-        self.progress.stop()
-        self.progress.pack_forget()
-        self.locate_btn.config(state="normal", bg=ACCENT)
+    do_GET = do_POST = do_PUT = do_DELETE = handle_request
 
-        if error:
-            self.status_var.set("Error.")
-            messagebox.showerror("Error", str(error))
-            return
-        if best is None:
-            self.status_var.set("No result — is your database empty?")
-            return
+    def route(self, method, parts, query):
+        if parts[:1] != ["api"]:
+            return self.static(parts) if method == "GET" else self.reply(404, {"error": "Not found."})
+        call = (method, *parts[1:2], len(parts))
+        name = parts[2] if len(parts) > 2 else ""
 
-        self.last_result_url = f"https://www.google.com/maps?q={best['lat']},{best['lon']}"
-        self._render_results(best)
-        self.status_var.set("Done.")
-        self.map_btn.config(state="normal")
+        if call == ("GET", "library", 2):
+            return self.reply(200, {"photos": library()})
+        if call == ("POST", "locate", 2):
+            return self.stream(locate_job, self.body(), min(50, max(1, int(query.get("candidates", 5)))))
+        if call == ("POST", "collect", 2):
+            data = self.json_body()
+            place = str(data.get("place", "")).strip()
+            if not place:
+                raise UserError("Type a city to collect from.")
+            return self.stream(collect_job, place, min(100, max(1, int(data.get("count", 10)))))
+        if call == ("POST", "photos", 2):
+            return self.reply(200, add_photo(query.get("name", "photo"), self.body()))
+        if call == ("GET", "photos", 3):
+            path = existing_photo(name)
+            if "thumb" in query:
+                return self.reply(200, thumbnail(path), "image/jpeg")
+            return self.reply(200, path.read_bytes(), mimetypes.guess_type(path.name)[0] or "image/jpeg")
+        if call == ("PUT", "photos", 3):
+            data = self.json_body()
+            lat, lon = float(data["lat"]), float(data["lon"])
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise UserError("Those coordinates are not on the map.")
+            return self.reply(200, name_and_set_location(name, lat, lon))
+        if call == ("DELETE", "photos", 3) or (call == ("POST", "photos", 4) and parts[3] == "restore"):
+            move_photo(name, restore=method == "POST")
+            return self.reply(200, {"photos": library()})
+        self.reply(404, {"error": "Not found."})
 
-    def _clear_results(self):
-        for w in self.result_frame.winfo_children():
-            w.destroy()
+    def static(self, parts):
+        path = (WEB / Path(*parts)).resolve() if parts else WEB / "index.html"
+        if WEB not in path.parents or not path.is_file():
+            return self.reply(404, b"Not found", "text/plain")
+        self.reply(200, path.read_bytes(), mimetypes.guess_type(path.name)[0] or "application/octet-stream", "no-cache")
 
-    def _render_results(self, best):
-        self._clear_results()
-        low = best["keypoint_matches"] < 20
-        badge_bg   = WARN if low else SUCCESS
-        badge_text = "LOW CONFIDENCE" if low else "MATCH FOUND"
 
-        tk.Label(self.result_frame, text=badge_text,
-                 font=("Segoe UI", 8, "bold"), bg=badge_bg, fg="white",
-                 padx=8, pady=3).pack(anchor="w", pady=(4, 10))
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows this option would let two copies share one port.
+    allow_reuse_address = sys.platform != "win32"
 
-        rows = [
-            ("Best match",        best["filename"]),
-            ("Coordinates",       f"{best['lat']:.6f}, {best['lon']:.6f}"),
-            ("Visual similarity", f"{best['similarity_score']:.3f}"),
-            ("Keypoint matches",  str(best["keypoint_matches"])),
-        ]
-        for label, value in rows:
-            row = tk.Frame(self.result_frame, bg=CARD)
-            row.pack(fill="x", pady=2)
-            tk.Label(row, text=label, font=("Segoe UI", 9), bg=CARD, fg=MUTED,
-                     width=18, anchor="w").pack(side="left")
-            tk.Label(row, text=value, font=("Segoe UI", 10, "bold"), bg=CARD, fg=TXT,
-                     anchor="w").pack(side="left")
 
-        if low:
-            tk.Label(self.result_frame,
-                     text="Low keypoint count — result may not be accurate.\n"
-                          "Try adding more reference photos to your database.",
-                     font=("Segoe UI", 9), bg=CARD, fg=WARN,
-                     justify="left", wraplength=460,
-                     ).pack(anchor="w", pady=(10, 4))
-        else:
-            tk.Frame(self.result_frame, bg=CARD, height=8).pack()
+def explain(error: Exception) -> str:
+    if isinstance(error, UserError):
+        return str(error)
+    print(f"{type(error).__name__}: {error}", file=sys.stderr)
+    if isinstance(error, ModuleNotFoundError):
+        return f"The Python package \u201c{error.name}\u201d is missing. Run: pip install -r requirements.txt"
+    if "urlopen" in str(error):
+        return "The matching models could not be downloaded. Connect to the internet and try again."
+    return f"Something went wrong: {error}"
 
-    def open_map(self):
-        if self.last_result_url:
-            webbrowser.open(self.last_result_url)
+
+def warm_up():
+    """Load the models while the person is choosing a photo, so the first search is quicker."""
+    try:
+        db.load_embedding_model()
+        locator.load_matcher(locator.pick_device())
+    except Exception as error:
+        explain(error)
+
+
+def open_window(url: str):
+    """A window without browser buttons where Edge or Chrome is installed, else a browser tab."""
+    folders = [os.environ.get(k, "") for k in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+    options = [Path(f) / p for f in folders if f for p in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")]
+    options += [Path(p) for p in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    )]
+    options += [Path(p) for p in map(shutil.which, ("google-chrome", "chromium", "microsoft-edge")) if p]
+    for browser in options:
+        if browser.is_file():
+            try:
+                subprocess.Popen([str(browser), f"--app={url}", "--window-size=1440,920"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            except OSError:
+                continue
+    webbrowser.open(url)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Open the Photo Locator app")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-window", action="store_true", help="Start the server without opening a window")
+    args = parser.parse_args()
+
+    os.chdir(ROOT)
+    try:
+        server = Server(("127.0.0.1", args.port), Handler)
+    except OSError:
+        server = Server(("127.0.0.1", 0), Handler)
+    url = f"http://127.0.0.1:{server.server_port}/"
+
+    threading.Thread(target=warm_up, daemon=True).start()
+    print(f"Photo Locator is running at {url}")
+    print("Close this window or press Ctrl+C to quit.")
+    if not args.no_window:
+        open_window(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
-    LocatorGUI(root)
-    root.mainloop()
+    main()
